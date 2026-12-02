@@ -62,6 +62,7 @@ func (d *decoder) reset() {
 	d.tableFlush = d.tableFlush[:0]
 	d.tableParentSlot = slotWriter{}
 	d.keyParts = d.keyParts[:0]
+	d.strParts = d.strParts[:0]
 	d.strict.Reset()
 }
 
@@ -287,6 +288,10 @@ type decoder struct {
 	// keyParts is the reusable buffer holding the decoded parts of the key of
 	// the current expression in the fused generic decode path.
 	keyParts [][]byte
+
+	// strParts is the reusable buffer holding the interned strings of
+	// keyParts, for the native map placement helpers.
+	strParts []string
 }
 
 // slotWriter remembers how to store a value at some location of the target
@@ -604,6 +609,45 @@ func (d *decoder) anyChildTable(cur map[string]interface{}, name string) map[str
 	return nm
 }
 
+// anyTableParts navigates a [table] header (given its key parts) to the map it
+// designates, creating intermediate tables as needed.
+func (d *decoder) anyTableParts(m map[string]interface{}, parts []string) map[string]interface{} {
+	cur := m
+	for _, name := range parts {
+		cur = d.anyChildTable(cur, name)
+	}
+	return cur
+}
+
+// anyArrayTableParts navigates a [[array table]] header (given its key
+// parts), appends a fresh element to the designated array, and returns it.
+// first is true the first time this header is seen, in which case any
+// pre-existing array (from a reused target) is reset.
+func (d *decoder) anyArrayTableParts(m map[string]interface{}, parts []string, first bool) map[string]interface{} {
+	cur := m
+	name := parts[0]
+	for i := 1; i < len(parts); i++ {
+		cur = d.anyChildTable(cur, name)
+		name = parts[i]
+	}
+	s, _ := cur[name].([]interface{})
+	if first {
+		s = s[:0]
+	}
+	elem := map[string]interface{}{}
+	cur[name] = append(s, elem)
+	return elem
+}
+
+// setAnyLeaf assigns av at the (possibly dotted) key parts within cur,
+// creating intermediate maps as needed.
+func (d *decoder) setAnyLeaf(cur map[string]interface{}, parts []string, av interface{}) {
+	for i := 0; i < len(parts)-1; i++ {
+		cur = d.anyChildTable(cur, parts[i])
+	}
+	cur[parts[len(parts)-1]] = av
+}
+
 // wrapError gives document context to errors generated while processing an
 // expression.
 func (d *decoder) wrapError(data []byte, err error) error {
@@ -824,6 +868,13 @@ walk:
 			pf = slotWriter{kind: 1, slot: elem}
 			v = elem
 		case reflect.Map:
+			if v.Type() == mapStringInterfaceType {
+				// Generic map: place the remaining key parts natively,
+				// with plain Go map operations, instead of reflecting
+				// segment by segment.
+				d.walkTableAnyMap(v, pf, idx, isArrayTable, first)
+				return nil
+			}
 			if v.IsNil() {
 				nm := reflect.MakeMap(v.Type())
 				d.storeSlot(&pf, nm)
@@ -1079,6 +1130,34 @@ walk:
 			return d.keyedError(expr, fmt.Errorf("cannot store a table in a %s", v.Kind()))
 		}
 	}
+}
+
+// walkTableAnyMap finishes the placement of a [table] or [[array table]]
+// header once the walk has reached a generic map: the remaining parts of the
+// key are navigated with the shared native placement (anyTableParts,
+// anyArrayTableParts), and the designated element is cached as the target of
+// the key-values that follow. v is the map; pf stores it back into its parent
+// if it was nil. first is the seen-tracker flag of an [[array table]] header:
+// on first sight any pre-existing array (from a reused target) is reset.
+func (d *decoder) walkTableAnyMap(v reflect.Value, pf slotWriter, idx int, isArrayTable bool, first bool) {
+	var m map[string]interface{}
+	if v.IsNil() {
+		m = map[string]interface{}{}
+		d.storeSlot(&pf, reflect.ValueOf(m))
+	} else {
+		m = v.Interface().(map[string]interface{})
+	}
+	if isArrayTable {
+		elem := d.anyArrayTableParts(m, d.tableKey[idx:], first)
+		d.tableTarget = reflect.ValueOf(elem)
+		// The element is a map (a reference type) already linked in its
+		// slice: key-values mutate it in place, nothing is stored back.
+		d.tableParentSlot = slotWriter{}
+	} else {
+		d.tableTarget = reflect.ValueOf(d.anyTableParts(m, d.tableKey[idx:]))
+		d.tableParentSlot = pf
+	}
+	d.tableTargetValid = true
 }
 
 // resumeCapture looks for an existing capture this table expression belongs

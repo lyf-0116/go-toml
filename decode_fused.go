@@ -131,12 +131,12 @@ func (d *decoder) fusedTable(b []byte, root map[string]interface{}, cur *map[str
 		if err != nil {
 			return nil, d.fusedSeenError(rawKey, d.keyParts, err)
 		}
-		*cur = d.anyArrayTableParts(root, d.keyParts, first)
+		*cur = d.anyArrayTableParts(root, d.stringParts(), first)
 	} else {
 		if _, err := d.seen.CheckTable(d.keyParts); err != nil {
 			return nil, d.fusedSeenError(rawKey, d.keyParts, err)
 		}
-		*cur = d.anyTableParts(root, d.keyParts)
+		*cur = d.anyTableParts(root, d.stringParts())
 	}
 	return b, nil
 }
@@ -170,18 +170,16 @@ func (d *decoder) fusedKeyVal(b []byte, cur map[string]interface{}) ([]byte, err
 		if err != nil {
 			return nil, err
 		}
-		leafID, err := d.seen.CheckKeyValue(d.keyParts)
-		if err != nil {
-			return nil, d.fusedSeenError(rawKey, d.keyParts, err)
-		}
-		if err := d.seen.CheckValueUnder(leafID, node); err != nil {
+		// The value node is handed to the tracker so that duplicate keys
+		// inside inline tables (and the arrays they contain) are rejected.
+		if err := d.seen.CheckKeyValue(d.keyParts, node); err != nil {
 			return nil, d.fusedSeenError(rawKey, d.keyParts, err)
 		}
 		av, err := d.decodeAny(node)
 		if err != nil {
 			return nil, err
 		}
-		d.setFusedLeaf(cur, d.keyParts, av)
+		d.setAnyLeaf(cur, d.stringParts(), av)
 		return rest, nil
 	}
 
@@ -196,15 +194,28 @@ func (d *decoder) fusedKeyVal(b []byte, cur map[string]interface{}) ([]byte, err
 	if err != nil {
 		return nil, err
 	}
-	if _, err := d.seen.CheckKeyValue(d.keyParts); err != nil {
+	// The scalar was scanned without building a node: it has no content to
+	// validate, so the value is nil.
+	if err := d.seen.CheckKeyValue(d.keyParts, nil); err != nil {
 		return nil, d.fusedSeenError(rawKey, d.keyParts, err)
 	}
 	av, err := d.fusedScalar(kind, value)
 	if err != nil {
 		return nil, err
 	}
-	d.setFusedLeaf(cur, d.keyParts, av)
+	d.setAnyLeaf(cur, d.stringParts(), av)
 	return rest, nil
+}
+
+// stringParts returns the interned strings of the current expression's key
+// parts (d.keyParts), for the native map placement helpers shared with
+// walkTable.
+func (d *decoder) stringParts() []string {
+	d.strParts = d.strParts[:0]
+	for _, p := range d.keyParts {
+		d.strParts = append(d.strParts, d.intern(p))
+	}
+	return d.strParts
 }
 
 // fusedSeenError turns a bare error returned by a SeenTracker parts-method
@@ -264,45 +275,6 @@ func (d *decoder) fusedScalar(kind unstable.Kind, value []byte) (interface{}, er
 	default:
 		return nil, unstable.NewParserError(value, "unsupported value kind %s", kind)
 	}
-}
-
-// anyTableParts navigates a [table] header (given its key parts) to the map it
-// designates, creating intermediate tables as needed.
-func (d *decoder) anyTableParts(m map[string]interface{}, parts [][]byte) map[string]interface{} {
-	cur := m
-	for _, p := range parts {
-		cur = d.anyChildTable(cur, d.intern(p))
-	}
-	return cur
-}
-
-// anyArrayTableParts navigates a [[array table]] header (given its key parts),
-// appends a fresh element to the designated array, and returns it. first is
-// true the first time this header is seen, in which case any pre-existing array
-// (from a reused target) is reset.
-func (d *decoder) anyArrayTableParts(m map[string]interface{}, parts [][]byte, first bool) map[string]interface{} {
-	cur := m
-	name := d.intern(parts[0])
-	for i := 1; i < len(parts); i++ {
-		cur = d.anyChildTable(cur, name)
-		name = d.intern(parts[i])
-	}
-	s, _ := cur[name].([]interface{})
-	if first {
-		s = s[:0]
-	}
-	elem := map[string]interface{}{}
-	cur[name] = append(s, elem)
-	return elem
-}
-
-// setFusedLeaf assigns av at the (possibly dotted) key parts within cur,
-// creating intermediate maps as needed.
-func (d *decoder) setFusedLeaf(cur map[string]interface{}, parts [][]byte, av interface{}) {
-	for i := 0; i < len(parts)-1; i++ {
-		cur = d.anyChildTable(cur, d.intern(parts[i]))
-	}
-	cur[d.intern(parts[len(parts)-1])] = av
 }
 
 // wrapFusedError gives document context to errors produced by the fused

@@ -84,6 +84,10 @@ type SeenTracker struct {
 	// scratch buffers for clear()
 	removedBuf []bool
 	remapBuf   []int32
+
+	// scratch buffer holding the key parts of the expression being
+	// checked, so that node-driven callers do not allocate
+	partsBuf [][]byte
 }
 
 // Reset brings the tracker to its initial state, with just a root table, so
@@ -169,20 +173,30 @@ func (s *SeenTracker) CheckExpression(node *unstable.Node) (bool, error) {
 	}
 	switch node.Kind {
 	case unstable.KeyValue:
-		return false, s.checkKeyValue(s.currentTable, node)
+		return false, s.checkKeyValue(s.currentTable, s.keyParts(node), node.Value())
 	case unstable.Table:
-		return s.checkTable(node)
+		return s.CheckTable(s.keyParts(node))
 	case unstable.ArrayTable:
-		return s.checkArrayTable(node)
+		return s.CheckArrayTable(s.keyParts(node))
 	default:
 		return false, fmt.Errorf("toml: unexpected expression kind %s", node.Kind)
 	}
 }
 
+// keyParts copies the parts of a node's key into the scratch buffer. The
+// result is invalidated by the next call, which is safe because the check
+// functions consume the parts before recursing into nested values.
+func (s *SeenTracker) keyParts(node *unstable.Node) [][]byte {
+	s.partsBuf = s.partsBuf[:0]
+	it := node.Key()
+	for it.Next() {
+		s.partsBuf = append(s.partsBuf, it.Node().Data)
+	}
+	return s.partsBuf
+}
+
 // CheckTable validates a [table] header given the decoded parts of its key.
-// It mirrors checkTable but is driven directly from the key parts instead of
-// an AST, for callers that decode without building one. It returns whether the
-// table is seen for the first time.
+// It returns whether the table is seen for the first time.
 func (s *SeenTracker) CheckTable(parts [][]byte) (bool, error) {
 	parent := int32(0)
 	for k := 0; k < len(parts); k++ {
@@ -231,8 +245,7 @@ func (s *SeenTracker) CheckTable(parts [][]byte) (bool, error) {
 }
 
 // CheckArrayTable validates a [[array table]] header given the decoded parts
-// of its key. It mirrors checkArrayTable but is driven directly from the key
-// parts. It returns whether the array table is seen for the first time.
+// of its key. It returns whether the array table is seen for the first time.
 func (s *SeenTracker) CheckArrayTable(parts [][]byte) (bool, error) {
 	parent := int32(0)
 	for k := 0; k < len(parts); k++ {
@@ -271,144 +284,27 @@ func (s *SeenTracker) CheckArrayTable(parts [][]byte) (bool, error) {
 	panic("unreachable: array table expression without key")
 }
 
-// CheckKeyValue validates the (possibly dotted) key of a key-value under the
-// current table, WITHOUT validating its value. It returns the id of the leaf
-// entry, so the caller can validate a container value with CheckValueUnder.
-func (s *SeenTracker) CheckKeyValue(parts [][]byte) (int32, error) {
-	parent := s.currentTable
+// CheckKeyValue validates a key-value under the current table: the
+// (possibly dotted) key parts, and the content of value when it is not nil
+// (inline tables cannot contain duplicate keys, including in the inline
+// tables and arrays they contain). A nil value is a scalar scanned without
+// building an AST node, which has no content to check.
+func (s *SeenTracker) CheckKeyValue(parts [][]byte, value *unstable.Node) error {
+	return s.checkKeyValue(s.currentTable, parts, value)
+}
+
+func (s *SeenTracker) checkKeyValue(parent int32, parts [][]byte, value *unstable.Node) error {
 	for k := 0; k < len(parts); k++ {
 		name := parts[k]
 		if k == len(parts)-1 {
 			if i := s.find(parent, name); i >= 0 {
-				return -1, fmt.Errorf("toml: key %s is already defined", name)
-			}
-			return s.create(parent, name, valueKind, false), nil
-		}
-
-		i := s.find(parent, name)
-		if i < 0 {
-			i = s.create(parent, name, kvTableKind, false)
-		} else if s.entries[i].kind != kvTableKind {
-			return -1, fmt.Errorf("toml: key %s is already defined", name)
-		}
-		parent = i
-	}
-	panic("unreachable: key-value expression without key")
-}
-
-// CheckValueUnder validates the content of a value stored under the given
-// entry (typically the leaf returned by CheckKeyValue): inline tables cannot
-// contain duplicate keys, including in the inline tables and arrays they
-// contain.
-func (s *SeenTracker) CheckValueUnder(parent int32, value *unstable.Node) error {
-	return s.checkValue(parent, value)
-}
-
-func (s *SeenTracker) checkTable(node *unstable.Node) (bool, error) {
-	parent := int32(0)
-
-	it := node.Key()
-	// Handle the intermediate parts of the key.
-	for it.Next() {
-		part := it.Node()
-		name := part.Data
-		if it.IsLast() {
-			// Final part of the key.
-			i := s.find(parent, name)
-			if i < 0 {
-				i = s.create(parent, name, tableKind, true)
-				s.currentTable = i
-				return true, nil
-			}
-			e := &s.entries[i]
-			switch e.kind {
-			case tableKind:
-				if e.explicit {
-					return false, fmt.Errorf("toml: table %s already exists", name)
-				}
-				e.explicit = true
-				s.currentTable = i
-				return false, nil
-			case kvTableKind:
-				return false, fmt.Errorf("toml: table %s already exists as defined by a dotted key", name)
-			case arrayTableKind:
-				return false, fmt.Errorf("toml: table %s already exists as an array of tables", name)
-			default:
-				return false, fmt.Errorf("toml: key %s should be a table, not a %s", name, e.kind)
-			}
-		}
-
-		i := s.find(parent, name)
-		if i < 0 {
-			i = s.create(parent, name, tableKind, false)
-		} else {
-			switch s.entries[i].kind {
-			case tableKind, arrayTableKind, kvTableKind:
-				// Tables created by dotted keys can receive new sub-tables,
-				// but cannot be redefined (handled by the last-part case).
-			default:
-				return false, fmt.Errorf("toml: key %s already exists as a value", name)
-			}
-		}
-		parent = i
-	}
-	panic("unreachable: table expression without key")
-}
-
-func (s *SeenTracker) checkArrayTable(node *unstable.Node) (bool, error) {
-	parent := int32(0)
-
-	it := node.Key()
-	for it.Next() {
-		part := it.Node()
-		name := part.Data
-		if it.IsLast() {
-			i := s.find(parent, name)
-			if i < 0 {
-				i = s.create(parent, name, arrayTableKind, true)
-				s.currentTable = i
-				return true, nil
-			}
-			if s.entries[i].kind != arrayTableKind {
-				return false, fmt.Errorf("toml: key %s already exists as a %s, but should be an array table", name, s.entries[i].kind)
-			}
-			// Make the descendants of this array table re-discoverable for
-			// the new element.
-			s.clear(i)
-			// Note: clear cannot move i because i comes before all its
-			// descendants.
-			s.currentTable = i
-			return false, nil
-		}
-
-		i := s.find(parent, name)
-		if i < 0 {
-			i = s.create(parent, name, tableKind, false)
-		} else {
-			switch s.entries[i].kind {
-			case tableKind, arrayTableKind, kvTableKind:
-				// Tables created by dotted keys can receive new sub-tables,
-				// but cannot be redefined (handled by the last-part case).
-			default:
-				return false, fmt.Errorf("toml: key %s already exists as a value", name)
-			}
-		}
-		parent = i
-	}
-	panic("unreachable: array table expression without key")
-}
-
-func (s *SeenTracker) checkKeyValue(parent int32, node *unstable.Node) error {
-	it := node.Key()
-	for it.Next() {
-		part := it.Node()
-		name := part.Data
-		if it.IsLast() {
-			if i := s.find(parent, name); i >= 0 {
 				return fmt.Errorf("toml: key %s is already defined", name)
 			}
 			id := s.create(parent, name, valueKind, false)
-			return s.checkValue(id, node.Value())
+			if value != nil {
+				return s.checkValue(id, value)
+			}
+			return nil
 		}
 
 		i := s.find(parent, name)
@@ -429,7 +325,8 @@ func (s *SeenTracker) checkValue(id int32, value *unstable.Node) error {
 	case unstable.InlineTable:
 		it := value.Children()
 		for it.Next() {
-			if err := s.checkKeyValue(id, it.Node()); err != nil {
+			kv := it.Node()
+			if err := s.checkKeyValue(id, s.keyParts(kv), kv.Value()); err != nil {
 				return err
 			}
 		}

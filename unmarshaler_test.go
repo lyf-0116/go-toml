@@ -5771,6 +5771,99 @@ e = 1
 	assert.Equal(t, 1, len(m["a"].([]interface{}))-1)
 }
 
+func TestUnmarshalGenericMapBothPaths(t *testing.T) {
+	// A generic map target is decoded through two paths: the fused decoder
+	// (Unmarshal, or Decoder with the unmarshaler interface disabled) and
+	// the AST table walker (Decoder with the unmarshaler interface
+	// enabled). Both must place tables and validate keys identically.
+	paths := []struct {
+		desc   string
+		decode func(data []byte, m *map[string]interface{}) error
+	}{
+		{
+			desc: "fused",
+			decode: func(data []byte, m *map[string]interface{}) error {
+				return toml.Unmarshal(data, m)
+			},
+		},
+		{
+			desc: "walker",
+			decode: func(data []byte, m *map[string]interface{}) error {
+				return toml.NewDecoder(bytes.NewReader(data)).
+					EnableUnmarshalerInterface().
+					Decode(m)
+			},
+		},
+	}
+
+	for _, p := range paths {
+		t.Run(p.desc+" inline table duplicate key", func(t *testing.T) {
+			m := map[string]interface{}{}
+			assert.Error(t, p.decode([]byte(`a = {b = 1, b = 2}`), &m))
+		})
+		t.Run(p.desc+" inline table duplicate key in array", func(t *testing.T) {
+			m := map[string]interface{}{}
+			assert.Error(t, p.decode([]byte(`a = [{b = 1, b = 2}]`), &m))
+		})
+		t.Run(p.desc+" inline table duplicate dotted key", func(t *testing.T) {
+			m := map[string]interface{}{}
+			assert.Error(t, p.decode([]byte(`a = {b.c = 1, b.c = 2}`), &m))
+		})
+		t.Run(p.desc+" reused map resets array table", func(t *testing.T) {
+			m := map[string]interface{}{}
+			assert.NoError(t, p.decode([]byte("[[x]]\nv = 1\n[[x]]\nv = 2"), &m))
+			assert.Equal(t, 2, len(m["x"].([]interface{})))
+			// Decoding a second document into the same map: the array
+			// table is seen for the first time again, so the elements of
+			// the first document do not survive.
+			assert.NoError(t, p.decode([]byte("[[x]]\nv = 3"), &m))
+			assert.Equal(t, 1, len(m["x"].([]interface{})))
+			assert.Equal(t,
+				map[string]interface{}{"v": int64(3)},
+				m["x"].([]interface{})[0].(map[string]interface{}))
+		})
+		t.Run(p.desc+" reused map merges tables", func(t *testing.T) {
+			m := map[string]interface{}{}
+			assert.NoError(t, p.decode([]byte("[a]\nb = 1"), &m))
+			assert.NoError(t, p.decode([]byte("[a]\nc = 2"), &m))
+			assert.Equal(t,
+				map[string]interface{}{"b": int64(1), "c": int64(2)},
+				m["a"].(map[string]interface{}))
+		})
+		t.Run(p.desc+" nested table placement", func(t *testing.T) {
+			m := map[string]interface{}{}
+			assert.NoError(t, p.decode([]byte("[a.b.c]\nd = 1"), &m))
+			assert.Equal(t,
+				map[string]interface{}{
+					"a": map[string]interface{}{
+						"b": map[string]interface{}{
+							"c": map[string]interface{}{"d": int64(1)},
+						},
+					},
+				},
+				m)
+		})
+		t.Run(p.desc+" table under array table element", func(t *testing.T) {
+			m := map[string]interface{}{}
+			assert.NoError(t, p.decode([]byte("[[a]]\nb = 1\n[a.c]\nd = 2"), &m))
+			assert.Equal(t,
+				map[string]interface{}{
+					"a": []interface{}{
+						map[string]interface{}{
+							"b": int64(1),
+							"c": map[string]interface{}{"d": int64(2)},
+						},
+					},
+				},
+				m)
+		})
+		t.Run(p.desc+" duplicate table header", func(t *testing.T) {
+			m := map[string]interface{}{}
+			assert.Error(t, p.decode([]byte("[a]\nb = 1\n[a]\nc = 2"), &m))
+		})
+	}
+}
+
 func TestIssue806_TableErrorContext(t *testing.T) {
 	// Errors raised while placing a [table] or [[array table]] into an
 	// incompatible target must be DecodeErrors carrying the position and key
