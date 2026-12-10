@@ -25,13 +25,17 @@ var decoderPool = sync.Pool{
 
 func getDecoder(strictMode, unmarshalerInterface bool) *decoder {
 	d := decoderPool.Get().(*decoder)
-	d.reset()
 	d.strict.Enabled = strictMode
 	d.unmarshalerInterface = unmarshalerInterface
 	return d
 }
 
 func putDecoder(d *decoder) {
+	// Release references into the decoded document before pooling the decoder:
+	// the parser arena and scratch buffers otherwise keep the last (possibly
+	// very large) input alive until the next decode.
+	d.reset()
+	d.p.Reset(nil)
 	decoderPool.Put(d)
 }
 
@@ -39,30 +43,123 @@ func putDecoder(d *decoder) {
 // buffers for reuse.
 func (d *decoder) reset() {
 	d.seen.Reset()
-	d.tableKey = d.tableKey[:0]
+	d.tableKey = resetStrings(d.tableKey, 1<<18)
 	d.skipUntilTable = false
-	d.path = d.path[:0]
+	d.path = resetPath(d.path, 1<<18)
+	for i := range d.captures {
+		d.captures[i] = rawCapture{}
+	}
 	d.captures = d.captures[:0]
+	if cap(d.captures) > 1<<13 {
+		d.captures = nil
+	}
 	d.captureIdx = -1
-	d.segIdx = d.segIdx[:0]
+	d.segIdx = resetInts(d.segIdx, 1<<18)
 	// Reuse the array-table counter slots across documents instead of
-	// deleting them: a zeroed slot is indistinguishable from an absent one,
-	// and keeping it alive means setArrayCount does not have to allocate a new
-	// *int every time the same path reappears. A safety valve bounds the table
-	// for adversarial inputs that introduce unboundedly many distinct paths.
+	// deleting them: bumping the generation makes every slot read as zero,
+	// and keeping slots alive means setArrayCount does not have to allocate
+	// a new one every time the same path reappears. A safety valve bounds
+	// the table for adversarial inputs that introduce unboundedly many
+	// distinct paths.
 	if len(d.arrayCounts) > 1<<14 {
 		d.arrayCounts = nil
-	} else {
-		for _, p := range d.arrayCounts {
-			*p = 0
-		}
 	}
+	d.acGen++
 	d.tableTarget = reflect.Value{}
 	d.tableTargetValid = false
-	d.tableFlush = d.tableFlush[:0]
+	d.tableFlush = resetFlushOps(d.tableFlush, 1<<17)
 	d.tableParentSlot = slotWriter{}
-	d.keyParts = d.keyParts[:0]
+	d.keyParts = resetByteSlices(d.keyParts, 1<<18)
+	d.keyRaws = resetByteSlices(d.keyRaws, 1<<18)
+	d.fusedParts = resetByteSlices(d.fusedParts, 1<<18)
+	d.fusedOps = resetFusedOps(d.fusedOps, 1<<18)
+	d.idStack = resetInt32s(d.idStack, 1<<18)
+	d.anyStack = resetInterfaces(d.anyStack, 1<<18)
+	d.kvStack = resetFusedKVs(d.kvStack, 1<<17)
+	if cap(d.pathScratch) > 1<<20 {
+		d.pathScratch = nil
+	} else {
+		d.pathScratch = d.pathScratch[:0]
+	}
+	d.fusedKVParts = nil
+	d.fusedValueSpan = nil
+	d.fusedNesting = 0
 	d.strict.Reset()
+}
+
+// reset* helpers discard the backing arrays of decoder scratch buffers once
+// they grow past the given capacity. Documents with huge arrays or tables are
+// rare; keeping their scratch storage alive in the pool would retain far more
+// memory than the next ordinary document needs.
+func resetStrings(s []string, maxCap int) []string {
+	if cap(s) > maxCap {
+		return nil
+	}
+	clear(s)
+	return s[:0]
+}
+
+func resetPath(s []pathPart, maxCap int) []pathPart {
+	if cap(s) > maxCap {
+		return nil
+	}
+	clear(s)
+	return s[:0]
+}
+
+func resetInts(s []int, maxCap int) []int {
+	if cap(s) > maxCap {
+		return nil
+	}
+	clear(s)
+	return s[:0]
+}
+
+func resetInt32s(s []int32, maxCap int) []int32 {
+	if cap(s) > maxCap {
+		return nil
+	}
+	clear(s)
+	return s[:0]
+}
+
+func resetFlushOps(s []flushOp, maxCap int) []flushOp {
+	if cap(s) > maxCap {
+		return nil
+	}
+	clear(s)
+	return s[:0]
+}
+
+func resetFusedOps(s []fusedOp, maxCap int) []fusedOp {
+	if cap(s) > maxCap {
+		return nil
+	}
+	return s[:0]
+}
+
+func resetFusedKVs(s []fusedKV, maxCap int) []fusedKV {
+	if cap(s) > maxCap {
+		return nil
+	}
+	clear(s)
+	return s[:0]
+}
+
+func resetInterfaces(s []interface{}, maxCap int) []interface{} {
+	if cap(s) > maxCap {
+		return nil
+	}
+	clear(s)
+	return s[:0]
+}
+
+func resetByteSlices(s [][]byte, maxCap int) [][]byte {
+	if cap(s) > maxCap {
+		return nil
+	}
+	clear(s)
+	return s[:0]
 }
 
 // Unmarshal deserializes a TOML document into a Go value.
@@ -169,7 +266,7 @@ func (d *Decoder) EnableUnmarshalerInterface() *Decoder {
 //	Inline Table     -> same as Table
 //	Array of Tables  -> same as Array and Table
 func (d *Decoder) Decode(v interface{}) error {
-	b, err := io.ReadAll(d.r)
+	b, err := readDocument(d.r)
 	if err != nil {
 		return fmt.Errorf("toml: %w", err)
 	}
@@ -180,19 +277,57 @@ func (d *Decoder) Decode(v interface{}) error {
 	return err
 }
 
+// readDocument reads the reader to its end. Readers that know their size
+// (bytes.Reader, strings.Reader, bytes.Buffer, ...) get a buffer of exactly
+// that size up front instead of io.ReadAll's growth sequence.
+func readDocument(r io.Reader) ([]byte, error) {
+	l, ok := r.(interface{ Len() int })
+	if !ok {
+		return io.ReadAll(r)
+	}
+	if l.Len() <= 0 {
+		return io.ReadAll(r)
+	}
+	b := make([]byte, 0, l.Len())
+	for {
+		n, err := r.Read(b[len(b):cap(b)])
+		b = b[:len(b)+n]
+		if err != nil {
+			if err == io.EOF {
+				return b, nil
+			}
+			return b, err
+		}
+		if len(b) == cap(b) {
+			// The reader may have grown (or lied): finish with ReadAll.
+			rest, err := io.ReadAll(r)
+			if err != nil {
+				return b, err
+			}
+			return append(b, rest...), nil
+		}
+	}
+}
+
 // pathPart is one part of the key path leading to a value. Parts that come
 // from the current table header only carry a name; parts that come from the
-// key of the current key-value expression also carry the AST node, and their
-// name is materialized lazily to avoid allocations.
+// key of the current key-value expression also carry the AST node — or, on
+// the fused (AST-free) path, the decoded part bytes and the range of its raw
+// span — and their name is materialized lazily to avoid allocations.
 type pathPart struct {
 	name string
 	node *unstable.Node
+	data []byte
+	rng  unstable.Range
 }
 
 // bytes returns the raw bytes of the key part.
 func (p *pathPart) bytes() []byte {
 	if p.node != nil {
 		return p.node.Data
+	}
+	if p.data != nil {
+		return p.data
 	}
 	return []byte(p.name)
 }
@@ -201,6 +336,9 @@ func (p *pathPart) bytes() []byte {
 func (p *pathPart) str() string {
 	if p.node != nil {
 		return string(p.node.Data)
+	}
+	if p.data != nil {
+		return string(p.data)
 	}
 	return p.name
 }
@@ -256,8 +394,11 @@ type decoder struct {
 	// arrayCounts tracks the number of elements appended to fixed-size
 	// arrays used as array tables, keyed by the NUL-joined key parts.
 	// Values are pointer slots so that updating an existing path does not
-	// allocate a new key string.
-	arrayCounts map[string]*int
+	// allocate a new key string. Slots stamped with an older generation
+	// than acGen read as zero, which resets all counts in O(1) between
+	// documents.
+	arrayCounts map[string]*acSlot
+	acGen       uint64
 
 	// Cached target of the current table, so that key-values do not need to
 	// walk the document structure from the root for every expression.
@@ -287,6 +428,68 @@ type decoder struct {
 	// keyParts is the reusable buffer holding the decoded parts of the key of
 	// the current expression in the fused generic decode path.
 	keyParts [][]byte
+
+	// Scratch buffers of the fused generic decode path for container values:
+	// anyStack accumulates array elements (and kvStack inline-table pairs)
+	// before the exact-size copy-out; fusedParts and fusedOps record the keys
+	// seen inside a container value so they can be validated by the
+	// seen-tracker after the whole expression has parsed (preserving error
+	// precedence); idStack is the scope stack used during that replay.
+	anyStack   []interface{}
+	kvStack    []fusedKV
+	fusedParts [][]byte
+	fusedOps   []fusedOp
+	idStack    []int32
+
+	// Fused struct-path state: keyRaws is the reusable buffer of raw key-part
+	// spans matching keyParts; fusedKVParts/fusedKVKeyRange describe the key
+	// of the key-value being decoded (for strict-mode reporting) and
+	// fusedValueSpan the exact raw span of its value (for error highlights).
+	keyRaws         [][]byte
+	fusedKVParts    [][]byte
+	fusedKVKeyRange unstable.Range
+	fusedValueSpan  []byte
+	fusedNesting    int
+
+	// valSeen validates the keys declared inside a single container value,
+	// which no later expression can reach: keeping them out of d.seen means
+	// the main tracker only ever holds reachable keys. Reset (cheaply) for
+	// every container value.
+	valSeen tracker.SeenTracker
+
+	// Small MRU memo of struct plan lookups: the key-values of a table hit
+	// the same few struct types over and over, and the global cache lookup
+	// costs an interface hash every time.
+	planMemo [8]struct {
+		t reflect.Type
+		p *structPlan
+	}
+}
+
+// planFor returns the struct plan of t, memoizing recent lookups.
+func (d *decoder) planFor(t reflect.Type) *structPlan {
+	if d.planMemo[0].t == t {
+		return d.planMemo[0].p
+	}
+	for i := 1; i < len(d.planMemo); i++ {
+		if d.planMemo[i].t == t {
+			e := d.planMemo[i]
+			copy(d.planMemo[1:i+1], d.planMemo[:i])
+			d.planMemo[0] = e
+			return e.p
+		}
+	}
+	p := planForType(t)
+	copy(d.planMemo[1:], d.planMemo[:len(d.planMemo)-1])
+	d.planMemo[0].t, d.planMemo[0].p = t, p
+	return p
+}
+
+// fusedKV is a deferred key-value of an inline table being decoded natively:
+// the parts d.fusedParts[lo:hi] of its key, and its decoded value.
+type fusedKV struct {
+	v      interface{}
+	lo, hi int32
 }
 
 // slotWriter remembers how to store a value at some location of the target
@@ -357,6 +560,9 @@ func (d *decoder) partString(p *pathPart) string {
 	if p.node != nil {
 		return d.intern(p.node.Data)
 	}
+	if p.data != nil {
+		return d.intern(p.data)
+	}
 	return p.name
 }
 
@@ -390,22 +596,28 @@ func (d *decoder) arrayCount(key []byte) int {
 	if d.arrayCounts == nil {
 		return 0
 	}
-	if p := d.arrayCounts[string(key)]; p != nil { // does not allocate
-		return *p
+	if p := d.arrayCounts[string(key)]; p != nil && p.gen == d.acGen { // does not allocate
+		return p.n
 	}
 	return 0
 }
 
 func (d *decoder) setArrayCount(key []byte, n int) {
 	if d.arrayCounts == nil {
-		d.arrayCounts = map[string]*int{}
+		d.arrayCounts = map[string]*acSlot{}
 	}
 	if p := d.arrayCounts[string(key)]; p != nil { // does not allocate
-		*p = n
+		p.gen = d.acGen
+		p.n = n
 		return
 	}
-	v := n
-	d.arrayCounts[string(key)] = &v
+	d.arrayCounts[string(key)] = &acSlot{gen: d.acGen, n: n}
+}
+
+// acSlot is an array-table element count, valid for one decode generation.
+type acSlot struct {
+	gen uint64
+	n   int
 }
 
 // resetChildArrayCounts forgets the counts of all the array tables under
@@ -420,7 +632,7 @@ func (d *decoder) resetChildArrayCounts(key []byte) {
 		if len(k) > len(key) && k[len(key)] == 0 && k[:len(key)] == string(key) {
 			// Zero instead of delete: the next element of the parent table
 			// will reuse the slot without allocating a new key.
-			*p = 0
+			p.n = 0
 		}
 	}
 }
@@ -512,27 +724,36 @@ func (d *decoder) unmarshal(data []byte, v interface{}) error {
 		}
 	}
 
-	// When the root target itself implements the Unmarshaler interface, the
-	// whole document decodes into it. Open a capture spanning the entire
-	// document up front: the top-level key-values then flow through the
-	// existing capture branch and any tables attach to it via resumeCapture,
-	// so UnmarshalTOML receives the assembled document exactly once.
-	if d.unmarshalerInterface && hasUnmarshaler(root) {
-		d.startRootCapture()
-	}
+	if !d.unmarshalerInterface {
+		// Reflection targets without the unmarshaler interface use the fused
+		// document loop: scalar key-values decode without an AST.
+		if err := d.fusedStructDocument(root, data); err != nil {
+			return err
+		}
+	} else {
+		// When the root target itself implements the Unmarshaler interface,
+		// the whole document decodes into it. Open a capture spanning the
+		// entire document up front: the top-level key-values then flow
+		// through the existing capture branch and any tables attach to it via
+		// resumeCapture, so UnmarshalTOML receives the assembled document
+		// exactly once.
+		if hasUnmarshaler(root) {
+			d.startRootCapture()
+		}
 
-	for d.p.NextExpression() {
-		err := d.handleRootExpression(d.p.Expression(), root)
-		if err != nil {
-			return d.wrapError(data, err)
+		for d.p.NextExpression() {
+			err := d.handleRootExpression(d.p.Expression(), root)
+			if err != nil {
+				return d.wrapError(data, err)
+			}
 		}
-	}
-	if err := d.p.Error(); err != nil {
-		var perr *unstable.ParserError
-		if errors.As(err, &perr) {
-			return wrapDecodeError(data, perr)
+		if err := d.p.Error(); err != nil {
+			var perr *unstable.ParserError
+			if errors.As(err, &perr) {
+				return wrapDecodeError(data, perr)
+			}
+			return err
 		}
-		return err
 	}
 
 	d.flushTable()
@@ -939,7 +1160,7 @@ walk:
 			}
 			idx++
 		case reflect.Struct:
-			plan := planForType(v.Type())
+			plan := d.planFor(v.Type())
 			f, found := plan.lookup(name)
 			if !found {
 				d.strict.MissingTable(expr)
@@ -1227,7 +1448,7 @@ func (d *decoder) resolveCapture(v reflect.Value, c *rawCapture, idx int, indexe
 
 	switch v.Kind() {
 	case reflect.Struct:
-		plan := planForType(v.Type())
+		plan := d.planFor(v.Type())
 		f, found := plan.lookup(name)
 		if !found {
 			return v, nil
@@ -1488,11 +1709,13 @@ func (d *decoder) descend(v reflect.Value, path []pathPart, idx int, expr *unsta
 		}
 		return v, nil
 	case reflect.Struct:
-		plan := planForType(v.Type())
+		plan := d.planFor(v.Type())
 		f, found := plan.lookupBytes(part.bytes())
 		if !found {
 			if part.node != nil {
 				d.strict.MissingField(expr)
+			} else if part.data != nil {
+				d.strict.MissingFieldParts(d.fusedKVKeyRange, d.fusedKVParts)
 			}
 			return v, nil
 		}
@@ -1558,7 +1781,7 @@ func (d *decoder) descend(v reflect.Value, path []pathPart, idx int, expr *unsta
 		}
 		elemIdx := cnt - 1
 		if elemIdx >= v.Len() {
-			return reflect.Value{}, unstable.NewParserError(keyHighlight(d.p.Data(), part.node),
+			return reflect.Value{}, unstable.NewParserError(partHighlight(d.p.Data(), &part),
 				"cannot reach element %d of array of size %d", elemIdx, v.Len())
 		}
 		elem := v.Index(elemIdx)
@@ -1571,7 +1794,7 @@ func (d *decoder) descend(v reflect.Value, path []pathPart, idx int, expr *unsta
 		}
 		return v, nil
 	default:
-		return reflect.Value{}, d.typeMismatchError("table", v.Type(), keyHighlight(d.p.Data(), part.node))
+		return reflect.Value{}, d.typeMismatchError("table", v.Type(), partHighlight(d.p.Data(), &part))
 	}
 }
 
@@ -1620,12 +1843,28 @@ func keyHighlight(doc []byte, node *unstable.Node) []byte {
 	return doc[node.Raw.Offset : node.Raw.Offset+node.Raw.Length]
 }
 
+// partHighlight returns a highlight for a key path part, whether it carries
+// an AST node or raw bytes from the fused path.
+func partHighlight(doc []byte, part *pathPart) []byte {
+	if part.node == nil && part.data != nil {
+		return doc[part.rng.Offset : part.rng.Offset+part.rng.Length]
+	}
+	return keyHighlight(doc, part.node)
+}
+
 // rawValue returns the raw bytes of the value of a key-value expression.
 func (d *decoder) rawValue(expr *unstable.Node, value *unstable.Node) []byte {
 	if value.Kind != unstable.InlineTable && value.Kind != unstable.Array {
 		return d.p.Raw(value.Raw)
 	}
-	if expr == nil || expr.Kind != unstable.KeyValue {
+	if expr == nil {
+		if d.fusedValueSpan != nil {
+			// Fused path: the exact span of the current key-value's value.
+			return d.fusedValueSpan
+		}
+		return d.p.Raw(value.Raw)
+	}
+	if expr.Kind != unstable.KeyValue {
 		// Inline container nested in another container: best effort.
 		return d.p.Raw(value.Raw)
 	}

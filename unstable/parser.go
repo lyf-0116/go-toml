@@ -103,7 +103,12 @@ func (p *Parser) Raw(raw Range) []byte {
 func (p *Parser) Reset(b []byte) {
 	p.data = b
 	p.left = b
-	p.nodes = p.nodes[:0]
+	if cap(p.nodes) > 1<<18 {
+		p.nodes = nil
+	} else {
+		clear(p.nodes)
+		p.nodes = p.nodes[:0]
+	}
 	p.err = nil
 	p.nesting = 0
 }
@@ -640,6 +645,37 @@ func (p *Parser) scanKey(b []byte, dst [][]byte) (parts [][]byte, raw, rest []by
 	}
 }
 
+// scanKeyRaws is scanKey, additionally appending the raw span of each part
+// (undecoded, quotes included — the same bytes a Key node's Raw range covers)
+// to raws.
+//
+// It is exposed to the root toml package through internal/parserbridge for the
+// fused decode paths; it is not part of the public API.
+func (p *Parser) scanKeyRaws(b []byte, dst, raws [][]byte) (parts, rawsOut [][]byte, raw, rest []byte, err error) {
+	parts = dst
+	rawsOut = raws
+	start := b
+	for {
+		praw, value, r, err := p.scanSimpleKey(b)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		parts = append(parts, value)
+		rawsOut = append(rawsOut, praw)
+
+		// r points just past the current part: the key spans from start to
+		// here, ignoring any whitespace that follows.
+		raw = start[:len(start)-len(r)]
+
+		b = skipWhitespace(r)
+		if len(b) > 0 && b[0] == '.' {
+			b = skipWhitespace(b[1:])
+			continue
+		}
+		return parts, rawsOut, raw, b, nil
+	}
+}
+
 // parseValue parses a single TOML value, which may be an array or inline table,
 // into the parser's arena. It returns the root node of the value and the rest
 // of the input. It resets the arena, so any node returned by a previous call to
@@ -934,6 +970,32 @@ func scanDateTime(b []byte) (Kind, []byte, []byte, []byte, error) {
 	return kind, tok, tok, b[i:], nil
 }
 
+// scanDecimalDigits is scanDigitsWithUnderscores specialized for decimal
+// digits, the overwhelmingly common case: it avoids the indirect isInRange
+// call on every byte.
+func scanDecimalDigits(b []byte, i int) (int, error) {
+	for i < len(b) {
+		c := b[i]
+		if c >= '0' && c <= '9' {
+			i++
+			continue
+		}
+		if c == '_' {
+			if i+1 >= len(b) || !isDigit(b[i+1]) {
+				end := i + 2
+				if end > len(b) {
+					end = len(b)
+				}
+				return 0, NewParserError(b[i:end], "number must have at least one digit between underscores")
+			}
+			i += 2
+			continue
+		}
+		break
+	}
+	return i, nil
+}
+
 // scanDigitsWithUnderscores scans a run of digits potentially separated by
 // underscores. b starts right after the first digit of the run. isInRange
 // selects the kind of digits. Returns the index after the run.
@@ -1032,7 +1094,7 @@ func scanIntOrFloat(b []byte) (Kind, []byte, []byte, []byte, error) {
 	digitsStart := i
 	i++
 	var err error
-	i, err = scanDigitsWithUnderscores(b, i, isDigit)
+	i, err = scanDecimalDigits(b, i)
 	if err != nil {
 		return Invalid, nil, nil, nil, err
 	}
@@ -1049,7 +1111,7 @@ func scanIntOrFloat(b []byte) (Kind, []byte, []byte, []byte, error) {
 			return Invalid, nil, nil, nil, NewParserError(highlight1(b[i:]), "decimal point must be followed by a digit")
 		}
 		i++
-		i, err = scanDigitsWithUnderscores(b, i, isDigit)
+		i, err = scanDecimalDigits(b, i)
 		if err != nil {
 			return Invalid, nil, nil, nil, err
 		}
@@ -1066,7 +1128,7 @@ func scanIntOrFloat(b []byte) (Kind, []byte, []byte, []byte, error) {
 			return Invalid, nil, nil, nil, NewParserError(highlight1(b[i:]), "exponent must contain at least one digit")
 		}
 		i++
-		i, err = scanDigitsWithUnderscores(b, i, isDigit)
+		i, err = scanDecimalDigits(b, i)
 		if err != nil {
 			return Invalid, nil, nil, nil, err
 		}
